@@ -59,6 +59,16 @@ mongoose
   .then(() => console.log("✅ Connected to MongoDB Atlas"))
   .catch((err) => console.error("❌ MongoDB connection error:", err));
 
+// Returns the native DB handle, waiting for the connection if it isn't ready
+// yet. Prevents "Cannot read properties of undefined (reading 'collection')"
+// when a request lands before Mongo has finished connecting.
+async function getDb() {
+  if (mongoose.connection.readyState !== 1) {
+    await mongoose.connection.asPromise();
+  }
+  return mongoose.connection.db;
+}
+
 // Submission on employes requirements
 
 const s3 = new AWS.S3({
@@ -141,8 +151,7 @@ app.get("/user/outlets", auth, async (req, res) => {
 // ── GET /outlet-slots → all added slots (shaped like outlets for the frontend) ──
 app.get("/outlet-slots", async (req, res) => {
   try {
-    const mongoose = require("mongoose");
-    const coll = mongoose.connection.db.collection("outletslots");
+    const coll = (await getDb()).collection("outletslots");
     const slots = await coll.find({}).toArray();
     const data = slots.map((s) => ({
       id: s.slotId,
@@ -166,8 +175,7 @@ app.get("/outlet-slots", async (req, res) => {
 // ── POST /outlet-slots → create the next slot ("- 2", then "- 3") for a base ──
 app.post("/outlet-slots", async (req, res) => {
   try {
-    const mongoose = require("mongoose");
-    const coll = mongoose.connection.db.collection("outletslots");
+    const coll = (await getDb()).collection("outletslots");
 
     const {
       parentOutlet,
@@ -246,8 +254,7 @@ app.post("/outlet-slots", async (req, res) => {
 // ── DELETE /outlet-slots/:id → remove one slot by its numeric slotId ──
 app.delete("/outlet-slots/:id", async (req, res) => {
   try {
-    const mongoose = require("mongoose");
-    const coll = mongoose.connection.db.collection("outletslots");
+    const coll = (await getDb()).collection("outletslots");
 
     const slotId = Number(req.params.id);
     if (!slotId || Number.isNaN(slotId)) {
@@ -2453,10 +2460,10 @@ app.get("/get-merch-accounts-dashboard", async (req, res) => {
       baseFilter.company = { $regex: new RegExp(`^${company.trim()}$`, "i") };
     }
 
-    if (clientAssigned) {
-      baseFilter.clientAssigned = {
-        $regex: new RegExp(`^${clientAssigned.trim()}$`, "i"),
-      };
+    if (clientAssigned && clientAssigned !== "ALL") {
+      // EXACT match (not a case-insensitive regex) so the { clientAssigned: 1 }
+      // index is actually used. A /.../i regex forces a full collection scan.
+      baseFilter.clientAssigned = clientAssigned.trim();
     }
 
     const projection = {
@@ -2474,6 +2481,7 @@ app.get("/get-merch-accounts-dashboard", async (req, res) => {
       createdBy: 1,
       createdAt: 1,
       outletsAssigned: 1,
+      outlet: 1, // read by the dashboard's outlet-coverage count
     };
 
     const mapStatus = (remarks) => {
@@ -2517,14 +2525,14 @@ app.get("/get-merch-accounts-dashboard", async (req, res) => {
             ],
           },
           projection,
-        ),
+        ).lean(),
         MerchAccount.find(
           {
             ...baseFilter,
             createdAt: { $gte: sevenDaysAgo },
           },
           projection,
-        ),
+        ).lean(),
       ]);
 
       const map = new Map();
@@ -2533,11 +2541,11 @@ app.get("/get-merch-accounts-dashboard", async (req, res) => {
       );
       accounts = Array.from(map.values());
     } else {
-      accounts = await MerchAccount.find(baseFilter, projection);
+      accounts = await MerchAccount.find(baseFilter, projection).lean();
     }
 
     const normalizedAccounts = accounts.map((a) => ({
-      ...a._doc,
+      ...a,
       remarks: mapStatus(a.remarks),
       dateHired: a.dateHired ? new Date(a.dateHired) : null,
       dateResigned: a.dateResigned ? new Date(a.dateResigned) : null,
@@ -2552,63 +2560,116 @@ app.get("/get-merch-accounts-dashboard", async (req, res) => {
 
 app.get("/get-merch-accounts", async (req, res) => {
   try {
-    const accounts = await MerchAccount.find(
-      {},
-      {
-        company: 1,
-        status: 1,
-        remarks: 1,
-        riderid: 1,
-        riderstatus: 1,
-        department: 1,
-        employeeNo: 1,
-        firstName: 1,
-        suffix: 1,
-        middleName: 1,
-        lastName: 1,
-        modeOfDisbursement: 1,
-        accountNumber: 1,
-        contact: 1,
-        email: 1,
-        birthday: 1,
-        age: 1,
-        sss: 1,
-        philhealth: 1,
-        hdmf: 1,
-        tin: 1,
-        position: 1,
-        dateHired: 1,
-        dateResigned: 1,
-        homeAddress: 1,
-        silBalance: 1,
+    // Optional filters — backward compatible. No query params => every account
+    // (old behavior). Pass ?clientAssigned=... to fetch only that client's rows.
+    const { clientAssigned, status, lite } = req.query;
 
-        reasonForLeaving: 1,
-        dateClearance: 1,
-        clearanceStatus: 1,
-        dateCleared: 1,
-        dateLastPay: 1,
-        verdictCalled: 1,
+    const filter = {};
+    if (clientAssigned && clientAssigned !== "ALL") {
+      // EXACT match (not a case-insensitive regex) so the { clientAssigned: 1 }
+      // index is actually used. A /.../i regex forces a full collection scan.
+      filter.clientAssigned = clientAssigned.trim();
+    }
+    if (status && status !== "ALL") {
+      // Case-insensitive so it matches however status was stored
+      // ("Inactive"/"INACTIVE"/…). No status index, but the collection is
+      // tiny so this scan is instant.
+      filter.status = { $regex: new RegExp(`^${status.trim()}$`, "i") };
+    }
 
-        clientAssigned: 1,
-        region: 1,
-        outlet: 1,
-        outletAssigned: 1,
-        outletsAssigned: 1,
-        outletStatusMap: 1,
-        deployStatus: 1,
-        deploymentType: 1,
-        employmentStatus: 1,
-        rateCardId: 1,
-        deployDate: 1,
-        undeployDate: 1,
-        applicantStatus: 1,
-        backOutReason: 1,
-        targetOnboardDate: 1,
-        outletAssignmentHistory: 1,
-        requirementsImages: 1,
-        temporaryDeployEndDate: 1,
-      },
-    );
+    // ?lite=1 returns ONLY the fields the deployment list + export actually use.
+    // Everything else (gov IDs, home address, email, birthday, contact, clearance
+    // dates, document images, full history) is dropped — this is what cuts the
+    // payload from multiple MB down to a few hundred KB. outletAssignmentHistory
+    // is sliced to just the latest entry (the only one the frontend reads).
+    const liteProjection = {
+      firstName: 1,
+      lastName: 1,
+      suffix: 1,
+      employeeNo: 1,
+      position: 1,
+      status: 1,
+      clientAssigned: 1,
+      outlet: 1,
+      riderstatus: 1,
+      outletsAssigned: 1,
+      outletStatusMap: 1,
+      outletAssignmentHistory: { $slice: -1 },
+      deployStatus: 1,
+      deploymentType: 1,
+      employmentStatus: 1,
+      rateCardId: 1,
+      deployDate: 1,
+      undeployDate: 1,
+      applicantStatus: 1,
+      backOutReason: 1,
+      targetOnboardDate: 1,
+      temporaryDeployEndDate: 1,
+      modeOfDisbursement: 1,
+      accountNumber: 1,
+    };
+
+    const fullProjection = {
+      company: 1,
+      status: 1,
+      remarks: 1,
+      riderid: 1,
+      riderstatus: 1,
+      department: 1,
+      employeeNo: 1,
+      firstName: 1,
+      suffix: 1,
+      middleName: 1,
+      lastName: 1,
+      modeOfDisbursement: 1,
+      accountNumber: 1,
+      contact: 1,
+      email: 1,
+      birthday: 1,
+      age: 1,
+      sss: 1,
+      philhealth: 1,
+      hdmf: 1,
+      tin: 1,
+      position: 1,
+      dateHired: 1,
+      dateResigned: 1,
+      homeAddress: 1,
+      silBalance: 1,
+
+      reasonForLeaving: 1,
+      dateClearance: 1,
+      clearanceStatus: 1,
+      dateCleared: 1,
+      dateLastPay: 1,
+      verdictCalled: 1,
+
+      clientAssigned: 1,
+      region: 1,
+      outlet: 1,
+      outletAssigned: 1,
+      outletsAssigned: 1,
+      outletStatusMap: 1,
+      deployStatus: 1,
+      deploymentType: 1,
+      employmentStatus: 1,
+      rateCardId: 1,
+      deployDate: 1,
+      undeployDate: 1,
+      applicantStatus: 1,
+      backOutReason: 1,
+      targetOnboardDate: 1,
+      outletAssignmentHistory: 1,
+      requirementsImages: 1,
+      temporaryDeployEndDate: 1,
+    };
+
+    const projection =
+      lite === "1" || lite === "true" ? liteProjection : fullProjection;
+
+    // .lean() returns plain JS objects instead of hydrated Mongoose docs —
+    // much faster and lighter for a large read-only result set.
+    const accounts = await MerchAccount.find(filter, projection).lean();
 
     res.status(200).json(accounts);
   } catch (error) {
@@ -3373,7 +3434,7 @@ const io = new Server(server, {
     origin: [
       "https://api-map.bmphrc.com", // production
       "http://localhost:3000", // local dev
-      "http://192.168.68.50:3000", // local dev over LAN — match YOUR frontend URL/port
+      "http://192.168.68.54:3000", // local dev over LAN — match YOUR frontend URL/port
     ],
     methods: ["GET", "POST"],
     credentials: true,
@@ -3388,4 +3449,14 @@ io.on("connection", (socket) => {
 
 app.set("io", io);
 
-server.listen(PORT, () => console.log("✅ server + socket.io running"));
+const startServer = () =>
+  server.listen(PORT, () => console.log("✅ server + socket.io running"));
+
+if (mongoose.connection.readyState === 1) {
+  startServer(); // already connected
+} else {
+  mongoose.connection.once("open", startServer); // wait for connection
+  mongoose.connection.on("error", (err) =>
+    console.error("❌ MongoDB connection error:", err),
+  );
+}

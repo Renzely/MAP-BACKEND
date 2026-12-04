@@ -127,6 +127,6 @@ const merchAccountSchema = new mongoose.Schema(
   },
   { timestamps: true },
 );
-
+merchAccountSchema.index({ clientAssigned: 1 });
 const MerchAccount = mongoose.model("MerchAccount", merchAccountSchema);
 module.exports = MerchAccount;
