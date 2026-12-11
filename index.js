@@ -655,8 +655,13 @@ app.post("/export-merch-accounts", async (req, res) => {
       Company: emp.company,
       Client: emp.clientAssigned,
       EmployeeNo: emp.employeeNo,
-      Fullname:
-        `${emp.lastName}, ${emp.firstName} ${emp.middleName || ""}`.trim(),
+      Fullname: `${emp.lastName || ""}, ${[
+        emp.firstName,
+        emp.middleName,
+        emp.suffix,
+      ]
+        .filter(Boolean)
+        .join(" ")}`.trim(),
       Status: emp.status,
       Remarks: emp.remarks,
       Position: emp.position,
@@ -3434,7 +3439,7 @@ const io = new Server(server, {
     origin: [
       "https://api-map.bmphrc.com", // production
       "http://localhost:3000", // local dev
-      "http://192.168.68.54:3000", // local dev over LAN — match YOUR frontend URL/port
+      "http://192.168.68.53:3000", // local dev over LAN — match YOUR frontend URL/port
     ],
     methods: ["GET", "POST"],
     credentials: true,
