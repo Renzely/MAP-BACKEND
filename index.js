@@ -14,6 +14,7 @@ const bcrypt = require("bcryptjs");
 const User = require("./users");
 const AdminUser = require("./adminUsers");
 const RovingGroup = require("./rovinggroup");
+const CoordinatorRoving = require("./coordinatorroving");
 const OutletSlot = require("./OutletSlot");
 const authMiddleware = require("./auth");
 const jwt = require("jsonwebtoken");
@@ -3008,6 +3009,198 @@ app.delete("/roving-groups/:id", async (req, res) => {
   }
 });
 
+// ════════════════════════════════════════════════════════════════════════════
+//  COORDINATOR ROVING  (new — separate schema from EFC Outlet roving)
+//  ID prefix "CRV-0001"; one payroll account per package.
+// ════════════════════════════════════════════════════════════════════════════
+
+// Build the next Coordinator Roving ID from the highest sequence stored.
+async function nextCoordinatorRovingId() {
+  const top = await CoordinatorRoving.findOne({})
+    .sort({ crvSeq: -1 })
+    .select("crvSeq")
+    .lean();
+  const nextSeq = (top?.crvSeq || 0) + 1;
+  return {
+    crvSeq: nextSeq,
+    crvId: `CRV-${String(nextSeq).padStart(4, "0")}`,
+  };
+}
+
+// ── List all coordinator roving packages ────────────────────────────────────
+app.get("/coordinator-roving", async (req, res) => {
+  try {
+    const data = await CoordinatorRoving.find({})
+      .sort({ createdAt: -1 })
+      .lean();
+    return res.status(200).json({ data });
+  } catch (err) {
+    console.error("GET /coordinator-roving error:", err);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// ── Create a coordinator roving package (CRV ID assigned automatically) ──────
+app.post("/coordinator-roving", async (req, res) => {
+  try {
+    const {
+      coordinatorId,
+      coordinatorName,
+      accountSupervisor,
+      region,
+      outlets,
+      payrollAccount,
+      updatedBy,
+    } = req.body;
+
+    if (!coordinatorName) {
+      return res.status(400).json({ message: "Coordinator is required." });
+    }
+    if (!Array.isArray(outlets) || outlets.length < 2) {
+      return res.status(400).json({
+        message: "A coordinator roving package needs at least 2 outlets.",
+      });
+    }
+    if (!payrollAccount) {
+      return res.status(400).json({ message: "Payroll account is required." });
+    }
+
+    const cleanOutlets = [...new Set(outlets.filter(Boolean))];
+
+    // Auto-generate the CRV ID. Retry once on a rare sequence collision.
+    let doc;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const { crvSeq, crvId } = await nextCoordinatorRovingId();
+      try {
+        doc = await CoordinatorRoving.create({
+          crvId,
+          crvSeq,
+          coordinatorId: coordinatorId || "",
+          coordinatorName,
+          accountSupervisor: accountSupervisor || "",
+          region: region || "",
+          outlets: cleanOutlets,
+          payrollAccount,
+          createdBy: updatedBy || "Unknown",
+        });
+        break;
+      } catch (e) {
+        if (
+          e.code === 11000 &&
+          attempt === 0 &&
+          (e.keyPattern?.crvId || e.keyPattern?.crvSeq)
+        ) {
+          continue;
+        }
+        throw e;
+      }
+    }
+
+    return res
+      .status(200)
+      .json({ message: "Coordinator roving package created", data: doc });
+  } catch (err) {
+    if (err.code === 11000) {
+      return res.status(409).json({
+        message: "Could not assign a Coordinator Roving ID, please try again.",
+      });
+    }
+    if (err.name === "ValidationError") {
+      return res.status(400).json({ message: err.message });
+    }
+    console.error("POST /coordinator-roving error:", err);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// ── Update a coordinator roving package (CRV ID is never changed) ────────────
+app.put("/coordinator-roving/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid package id." });
+    }
+
+    const {
+      coordinatorId,
+      coordinatorName,
+      accountSupervisor,
+      region,
+      outlets,
+      payrollAccount,
+      updatedBy,
+    } = req.body;
+
+    if (!coordinatorName) {
+      return res.status(400).json({ message: "Coordinator is required." });
+    }
+    if (!Array.isArray(outlets) || outlets.length < 2) {
+      return res.status(400).json({
+        message: "A coordinator roving package needs at least 2 outlets.",
+      });
+    }
+    if (!payrollAccount) {
+      return res.status(400).json({ message: "Payroll account is required." });
+    }
+
+    const cleanOutlets = [...new Set(outlets.filter(Boolean))];
+
+    // crvId / crvSeq are intentionally NOT in the $set — the id stays fixed.
+    const updated = await CoordinatorRoving.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          coordinatorId: coordinatorId || "",
+          coordinatorName,
+          accountSupervisor: accountSupervisor || "",
+          region: region || "",
+          outlets: cleanOutlets,
+          payrollAccount,
+          updatedBy: updatedBy || "Unknown",
+        },
+      },
+      { new: true, runValidators: true },
+    );
+
+    if (!updated) {
+      return res
+        .status(404)
+        .json({ message: "Coordinator roving package not found." });
+    }
+    return res
+      .status(200)
+      .json({ message: "Coordinator roving package updated", data: updated });
+  } catch (err) {
+    if (err.name === "ValidationError") {
+      return res.status(400).json({ message: err.message });
+    }
+    console.error("PUT /coordinator-roving/:id error:", err);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
+// ── Delete a coordinator roving package ──────────────────────────────────────
+app.delete("/coordinator-roving/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid package id." });
+    }
+    const deleted = await CoordinatorRoving.findByIdAndDelete(id);
+    if (!deleted) {
+      return res
+        .status(404)
+        .json({ message: "Coordinator roving package not found." });
+    }
+    return res
+      .status(200)
+      .json({ message: "Coordinator roving package deleted" });
+  } catch (err) {
+    console.error("DELETE /coordinator-roving/:id error:", err);
+    return res.status(500).json({ message: "Server error" });
+  }
+});
+
 // UPDATE USER STATUS
 
 app.put("/update-user-status", async (req, res) => {
@@ -3439,7 +3632,7 @@ const io = new Server(server, {
     origin: [
       "https://api-map.bmphrc.com", // production
       "http://localhost:3000", // local dev
-      "http://192.168.68.53:3000", // local dev over LAN — match YOUR frontend URL/port
+      "http://192.168.68.50:3000", // local dev over LAN — match YOUR frontend URL/port
     ],
     methods: ["GET", "POST"],
     credentials: true,
